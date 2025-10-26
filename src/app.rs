@@ -1,9 +1,9 @@
-
-
 use nalgebra_glm as glm;
 use glm::{Mat4, Vec3, Vec4};
 use minifb::{Key, Window};
 use std::time::Instant;
+
+use std::collections::HashSet;
 
 use rayon::prelude::*;
 
@@ -15,6 +15,8 @@ use crate::skybox::Skybox;
 use crate::vertex::Vertex;
 use crate::shaders::{self, PlanetShader};
 use crate::{triangle, Uniforms};
+
+use std::f32::consts;
 
 #[inline]
 fn create_model_matrix(translation: Vec3, scale: f32, rotation: Vec3) -> Mat4 {
@@ -101,6 +103,29 @@ fn draw_line_2d_add_noz(
     }
 }
 
+/// Screen-space depth-tested edge with linear depth interpolation (for panel lines)
+#[inline]
+fn draw_edge_screen_depth(
+    fb: &mut Framebuffer,
+    ax: f32, ay: f32, az: f32,
+    bx: f32, by: f32, bz: f32,
+    color: u32,
+) {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let steps = dx.abs().max(dy.abs()).ceil() as i32;
+    if steps <= 0 { return; }
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = (ax + dx * t).round() as isize;
+        let y = (ay + dy * t).round() as isize;
+        let z = az + (bz - az) * t;
+        if x >= 0 && y >= 0 && (x as usize) < fb.width && (y as usize) < fb.height {
+            fb.plot(x as usize, y as usize, color, z);
+        }
+    }
+}
+
 /// Project a world position to screen (for trail points)
 #[inline]
 fn project_to_screen(
@@ -174,6 +199,8 @@ pub struct App {
     skybox: Skybox,
     sphere_arrays: Vec<Vertex>,
     ring_arrays: Vec<Vertex>,
+    spaceship_arrays: Vec<Vertex>,
+    spaceship_scale: f32,
 
     // state
     start_time: Instant,
@@ -226,16 +253,22 @@ pub struct App {
     warp_from: Inspect,
     warp_to: Inspect,
     warp_seed: u32,
+    pending_inspect: Option<Inspect>,
+
+    // hotkey/warp debounce state
+    prev_keys: HashSet<Key>,
+    warp_cooldown: f32,
 }
 
 impl App {
     pub fn new() -> Self {
-        let skybox = Skybox::load("assets/skybox");
+        let skybox = Skybox::new();
         let sphere = Obj::load("assets/models/sphere.obj").expect("Failed to load sphere");
         let ring   = Obj::load("assets/models/ring.obj").expect("Failed to load ring.obj");
+        let spaceship = Obj::load("assets/models/spaceship.obj").expect("Failed to load spaceship.obj");
 
         Self {
-            camera: Camera::new(3600.0),
+            camera: Camera::new(3200.0),
             fov_y: 60.0_f32.to_radians(),
             near: 50.0,
             far: 8000.0,
@@ -243,6 +276,8 @@ impl App {
             skybox,
             sphere_arrays: sphere.get_vertex_array(),
             ring_arrays: ring.get_vertex_array(),
+            spaceship_arrays: spaceship.get_vertex_array(),
+            spaceship_scale: 36.0,
 
             start_time: Instant::now(),
             last_frame_time: Instant::now(),
@@ -288,10 +323,13 @@ impl App {
             // warp init
             warp_active: false,
             warp_t: 0.0,
-            warp_duration: 0.6,
+            warp_duration: 1.2,
             warp_from: Inspect::All,
             warp_to: Inspect::All,
             warp_seed: 1,
+            pending_inspect: None,
+            prev_keys: HashSet::new(),
+            warp_cooldown: 0.0,
         }
     }
 
@@ -303,8 +341,22 @@ impl App {
     #[inline] fn lerp3(a: Vec3, b: Vec3, t: f32) -> Vec3 { a + (b - a) * t }
     #[inline] fn ease_in_out_cubic(x: f32) -> f32 { if x < 0.5 { 4.0 * x * x * x } else { 1.0 - ((-2.0 * x + 2.0).powi(3) * 0.5) } }
 
+    fn request_warp(&mut self, to: Inspect) {
+        // Debounce: if cooling down and not currently warping, ignore request
+        if self.warp_cooldown > 0.0 && !self.warp_active { return; }
+        // If a warp is already running, queue the next target to avoid overlapping transitions
+        if self.warp_active {
+            // If it's already queued and identical, keep it; else replace
+            self.pending_inspect = Some(to);
+            return;
+        }
+        // If we're already at 'to' and not warping, nothing to do
+        if self.inspect == to { return; }
+        self.start_warp(to);
+    }
+
     fn start_warp(&mut self, to: Inspect) {
-        if self.inspect == to && !self.warp_active { return; }
+        // Start a new warp safely. Do not allow re-entry; caller ensures not active.
         self.warp_active = true;
         self.warp_t = 0.0;
         self.warp_duration = 0.6; // tweak 0.4–0.8
@@ -315,16 +367,36 @@ impl App {
         self.warp_seed = us.wrapping_mul(1664525).wrapping_add(1013904223);
     }
 
-    pub fn handle_hotkeys(&mut self, window: &Window) {
-        if window.is_key_down(Key::Key0) { self.start_warp(Inspect::All); }
-        if window.is_key_down(Key::Key1) { self.start_warp(Inspect::Star); }
-        if window.is_key_down(Key::Key2) { self.start_warp(Inspect::Rocky); }
-        if window.is_key_down(Key::Key3) { self.start_warp(Inspect::Gas); }
-        if window.is_key_down(Key::Key4) { self.start_warp(Inspect::Lava); }
-        if window.is_key_down(Key::Key5) { self.start_warp(Inspect::Verdant); }
-        if window.is_key_down(Key::Key6) { self.start_warp(Inspect::GasGold); }
+    pub fn handle_hotkeys(&mut self, window: &Window, dt: f32) {
+        // cooldown ticks down even if no input
+        if self.warp_cooldown > 0.0 {
+            self.warp_cooldown = (self.warp_cooldown - dt).max(0.0);
+        }
 
-        // keep previous zoom behavior for initial state changes after warp completes
+        // helper: rising-edge detection
+        let mut pressed = |k: Key, prev: &HashSet<Key>| -> bool {
+            window.is_key_down(k) && !prev.contains(&k)
+        };
+
+        // snapshot previous keys (clone small set)
+        let prev = self.prev_keys.clone();
+
+        // queue targets on discrete key presses only (not while holding)
+        if pressed(Key::Key0, &prev) { self.request_warp(Inspect::All); }
+        if pressed(Key::Key1, &prev) { self.request_warp(Inspect::Star); }
+        if pressed(Key::Key2, &prev) { self.request_warp(Inspect::Rocky); }
+        if pressed(Key::Key3, &prev) { self.request_warp(Inspect::Gas); }
+        if pressed(Key::Key4, &prev) { self.request_warp(Inspect::Lava); }
+        if pressed(Key::Key5, &prev) { self.request_warp(Inspect::Verdant); }
+        if pressed(Key::Key6, &prev) { self.request_warp(Inspect::GasGold); }
+
+        // update prev_keys for next frame
+        self.prev_keys.clear();
+        for k in [Key::Key0,Key::Key1,Key::Key2,Key::Key3,Key::Key4,Key::Key5,Key::Key6] {
+            if window.is_key_down(k) { self.prev_keys.insert(k); }
+        }
+
+        // if inspect changed (and not currently warping), snap zoom once
         if self.inspect != self.prev_inspect && !self.warp_active {
             let focus_radius = match self.inspect {
                 Inspect::Star     => self.star_scale * 1.30,
@@ -344,12 +416,15 @@ impl App {
     pub fn frame(&mut self, framebuffer: &mut Framebuffer, window: &Window) {
         // input
         self.camera.update_input(window);
-        self.handle_hotkeys(window);
 
         // delta time for animations (warp, etc.)
         let now = Instant::now();
-        let dt = (now - self.last_frame_time).as_secs_f32();
+        let mut dt = (now - self.last_frame_time).as_secs_f32();
+        if !dt.is_finite() { dt = 0.0; }
+        dt = dt.clamp(0.0, 0.1);
         self.last_frame_time = now;
+
+        self.handle_hotkeys(window, dt);
 
         // time: keep ORBITS continuous always; optionally freeze only spin/animated layers when inspecting
         let t_real = self.start_time.elapsed().as_secs_f32();
@@ -402,19 +477,39 @@ impl App {
 
             let r_from = radius_for(self.warp_from) * inspect_zoom;
             let r_to   = radius_for(self.warp_to)   * inspect_zoom;
-            self.camera.frame_radius(Self::lerp(r_from, r_to, s));
+            let mut r_blend = Self::lerp(r_from, r_to, s);
+            if !r_blend.is_finite() || r_blend.is_nan() || r_blend <= 0.0 { r_blend = 1000.0; }
+            self.camera.frame_radius(r_blend);
 
             if raw >= 1.0 {
+                // Finish this warp
                 self.warp_active = false;
                 self.inspect = self.warp_to;
                 self.prev_inspect = self.inspect;
-                self.camera.frame_radius(r_to);
+
+                // Snap camera to the final radius safely
+                let mut safe_r_to = r_to;
+                if !safe_r_to.is_finite() || safe_r_to.is_nan() || safe_r_to.is_sign_negative() {
+                    safe_r_to = 1000.0;
+                }
+                self.camera.frame_radius(safe_r_to);
+
+                // Add cooldown to prevent immediate re-entry and key-bounce
+                self.warp_cooldown = 0.15;
+
+                // If a new target was queued during the warp, start it now
+                if let Some(next) = self.pending_inspect.take() {
+                    // Avoid immediately retriggering if same as current
+                    if next != self.inspect {
+                        self.start_warp(next);
+                    }
+                }
             }
             (blended_target, 1.0)
         } else {
-            self.camera.frame_radius(radius_for(self.inspect) * inspect_zoom);
             let tgt = target_for(self.inspect);
-            let amb = if matches!(self.inspect, Inspect::All) { self.ambient_planet } else { 1.0 };
+            let mut amb = if matches!(self.inspect, Inspect::All) { self.ambient_planet } else { 1.0 };
+            if !amb.is_finite() { amb = 1.0; }
             (tgt, amb)
         };
 
@@ -425,6 +520,19 @@ impl App {
         // skybox
         let (yaw, pitch) = self.camera.angles();
         self.skybox.draw(framebuffer, self.fov_y, yaw, pitch);
+
+        // Generic unlit mesh renderer (base-color only)
+        let mut render_mesh_unlit = |fb: &mut Framebuffer, uniforms: &Uniforms, verts: &[Vertex], base: Color| {
+            let transformed: Vec<_> = verts.par_iter().map(|v| shaders::vertex_shader(v, uniforms)).collect();
+            let tris: Vec<_> = transformed.chunks_exact(3).map(|c| [c[0].clone(), c[1].clone(), c[2].clone()]).collect();
+            let frags: Vec<_> = tris.par_iter().flat_map(|tri| triangle::triangle(&tri[0], &tri[1], &tri[2], uniforms.light_dir, base, uniforms.ambient)).collect();
+            for f in frags {
+                let x = f.position.x as isize; let y = f.position.y as isize;
+                if x >= 0 && y >= 0 && (x as usize) < fb.width && (y as usize) < fb.height {
+                    fb.plot(x as usize, y as usize, f.color.to_hex(), f.depth);
+                }
+            }
+        };
 
         // render the whole system
         self.draw_system(framebuffer, view, proj, screen_size, t_real, t_orbit, t_spin, ambient_for_planets, frozen, aspect);
@@ -470,6 +578,38 @@ impl App {
             }
         };
 
+        // Inserted: Generic unlit mesh renderer (base-color only)
+        let mut render_mesh_unlit = |fb: &mut Framebuffer, uniforms: &Uniforms, verts: &[Vertex], base: Color| {
+            // Vertex transform (parallel)
+            let transformed: Vec<_> = verts.par_iter()
+                .map(|v| shaders::vertex_shader(v, uniforms))
+                .collect();
+            // Primitive assembly
+            let tris: Vec<_> = transformed
+                .chunks_exact(3)
+                .map(|c| [c[0].clone(), c[1].clone(), c[2].clone()])
+                .collect();
+            // Rasterize (unlit) in parallel
+            let frags: Vec<_> = tris.par_iter()
+                .flat_map(|tri| triangle::triangle(
+                    &tri[0],
+                    &tri[1],
+                    &tri[2],
+                    uniforms.light_dir,
+                    base,
+                    uniforms.ambient,
+                ))
+                .collect();
+            // Write
+            for f in frags {
+                let x = f.position.x as isize;
+                let y = f.position.y as isize;
+                if x >= 0 && y >= 0 && (x as usize) < fb.width && (y as usize) < fb.height {
+                    fb.plot(x as usize, y as usize, f.color.to_hex(), f.depth);
+                }
+            }
+        };
+
         let is_visible = |center: Vec3, radius: f32| -> bool {
             is_sphere_visible(&view, self.fov_y, aspect, self.near, self.far, center, radius)
         };
@@ -489,6 +629,7 @@ impl App {
         let gas_center = self.center_on_circle(gas_orbit, self.gas_orbit_speed * t_orbit);
         let gas_gold_orbit = self.rocky_orbit + self.gas_gold_orbit_rel;
         let gas_gold_center = self.center_on_circle(gas_gold_orbit, self.gas_gold_orbit_speed * t_orbit);
+
 
         // Inspect toggles
         let allow_star     = matches!(self.inspect, Inspect::All | Inspect::Star);
@@ -683,7 +824,177 @@ impl App {
             if verdant_visible  { self.draw_trail(framebuffer, &view, &proj, screen_size, &self.verdant_trail,  0x4CFF7A); }
             if gas_gold_visible { self.draw_trail(framebuffer, &view, &proj, screen_size, &self.gas_gold_trail, 0xE8B84A); }
         }
-        // ======= END: ported rendering =======
+
+        // === Player spaceship (third-person, follows camera) ===
+        if !self.warp_active {
+            // Choose a focal target: use current inspection target's center to align ship
+            let current_target = match self.inspect {
+                Inspect::All | Inspect::Star => Vec3::new(0.0,0.0,0.0),
+                Inspect::Rocky   => self.center_on_circle(self.rocky_orbit,                             self.rocky_orbit_speed * t_orbit),
+                Inspect::Gas     => self.center_on_circle(self.rocky_orbit + self.gas_orbit_rel,        self.gas_orbit_speed * t_orbit),
+                Inspect::Lava    => self.center_on_circle(self.rocky_orbit + self.lava_orbit_rel,       self.lava_orbit_speed * t_orbit),
+                Inspect::Verdant => self.center_on_circle(self.rocky_orbit + self.verdant_orbit_rel,    self.verdant_orbit_speed * t_orbit),
+                Inspect::GasGold => self.center_on_circle(self.rocky_orbit + self.gas_gold_orbit_rel,   self.gas_gold_orbit_speed * t_orbit),
+            };
+            let eye = self.camera.eye(current_target);
+
+            // Basis vectors (robust: protect against zero-length)
+            let mut forward = current_target - eye;
+            if glm::length(&forward) < 1e-5 {
+                forward = Vec3::new(0.0, 0.0, -1.0);
+            }
+            forward = glm::normalize(&forward);
+            let world_up = Vec3::new(0.0, 1.0, 0.0);
+            let right = glm::normalize(&glm::cross(&forward, &world_up));
+            let up = glm::normalize(&glm::cross(&right, &forward));
+
+            // Keep the ship at a constant camera-relative offset regardless of zoom
+            let base_forward_dist = 420.0;
+            let base_up_offset    = 140.0;
+            let mut desired_ship = eye + forward * base_forward_dist - up * base_up_offset;
+
+            // Obstacles: use ring outer radius for the gold gas giant to avoid its ring collision
+            let ring2_outer = self.gas_gold_scale * 1.35 * 1.05; // matches RingGold glow scale
+            let obstacles: [(Vec3, f32); 6] = [
+                (Vec3::new(0.0, 0.0, 0.0), self.star_scale * 1.32 + 12.0),           // star + corona margin
+                (rocky_center,   self.rocky_scale   * 1.05 + 12.0),
+                (lava_center,    self.lava_scale    * 1.05 + 12.0),
+                (verdant_center, self.verdant_scale * 1.05 + 12.0),
+                (gas_center,     self.gas_scale     * 1.08 + 16.0),                   // sphere + small ring guard
+                (gas_gold_center, ring2_outer + 18.0),                                // ring outer + margin
+            ];
+
+            // Iterative resolution: if colliding, increase camera distance so ship moves out with it.
+            // This keeps formation and avoids NaNs/overlaps when planets drift into the ship.
+            let mut cam_dist = self.camera.distance();
+            let mut ship_pos = desired_ship;
+
+            // Helper to test penetration of ship_pos against all obstacles
+            let mut penetration = |p: Vec3| -> f32 {
+                let mut max_pen = 0.0f32;
+                for (center, radius) in &obstacles {
+                    let d = glm::distance(&p, center);
+                    if d.is_finite() {
+                        let pen = radius - d;
+                        if pen > max_pen { max_pen = pen; }
+                    }
+                }
+                max_pen
+            };
+
+            // Resolve up to a few steps; each time we push camera outward and recompute formation
+            for _ in 0..6 {
+                let pen = penetration(ship_pos);
+                if pen <= 0.0 { break; }
+                cam_dist += pen + 10.0;                 // small safety margin
+                self.camera.set_distance(cam_dist);
+                let new_eye = self.camera.eye(current_target);
+                ship_pos = new_eye + forward * base_forward_dist - up * base_up_offset;
+            }
+
+            // Final clamp fallback: if still numerically problematic, nudge along -forward slightly
+            if !ship_pos.x.is_finite() || !ship_pos.y.is_finite() || !ship_pos.z.is_finite() {
+                ship_pos = (eye + forward * (base_forward_dist + 20.0)) - up * base_up_offset;
+            }
+
+            // Orient the ship to face along camera forward, then rotate 180° around Y so the nose faces the camera.
+            // Flip vertically (X + PI) and horizontally (Y + PI); no extra roll
+            let (cyaw, cpitch) = self.camera.angles();
+            let ship_rot = Vec3::new(cpitch + std::f32::consts::PI, cyaw + std::f32::consts::PI, 0.0);
+
+            // Model matrix & uniforms
+            let mm_ship = create_model_matrix(ship_pos, self.spaceship_scale, ship_rot);
+            let hull_color = Color::from_hex(0x2E3A58); // Deep navy
+            let edge_color = Color::from_hex(0x1A2030); // Copper-ish dark for panel lines
+            let u_ship = Uniforms {
+                model_matrix: mm_ship,
+                view_matrix: view,
+                proj_matrix: proj,
+                screen_size,
+                light_dir: forward,        // not used by unlit fill
+                base_color: hull_color,
+                ambient: 0.0,
+                star_pos: Vec3::new(0.0,0.0,0.0),
+            };
+
+            // === Transform vertices once ===
+            let transformed: Vec<_> = self.spaceship_arrays
+                .par_iter()
+                .map(|v| shaders::vertex_shader(v, &u_ship))
+                .collect();
+
+            // Assemble triangles
+            let tris: Vec<_> = transformed
+                .chunks_exact(3)
+                .map(|c| [c[0].clone(), c[1].clone(), c[2].clone()])
+                .collect();
+
+            // Fill (flat/unlit) so the hull is solid
+            let frags_fill: Vec<_> = tris
+                .par_iter()
+                .flat_map(|tri| triangle::triangle(
+                    &tri[0], &tri[1], &tri[2],
+                    u_ship.light_dir,
+                    hull_color,
+                    u_ship.ambient,
+                ))
+                .collect();
+            for f in frags_fill {
+                let x = f.position.x as isize; let y = f.position.y as isize;
+                if x >= 0 && y >= 0 && (x as usize) < framebuffer.width && (y as usize) < framebuffer.height {
+                    framebuffer.plot(x as usize, y as usize, f.color.to_hex(), f.depth);
+                }
+            }
+
+            // Edge overlay (depth-tested panel lines) — draw three edges per triangle with interpolated depth
+            for tri in &tris {
+                let a = &tri[0].transformed_position;
+                let b = &tri[1].transformed_position;
+                let c = &tri[2].transformed_position;
+
+                let col = edge_color.to_hex();
+                draw_edge_screen_depth(
+                    framebuffer,
+                    a.x, a.y, a.z,
+                    b.x, b.y, b.z,
+                    col
+                );
+                draw_edge_screen_depth(
+                    framebuffer,
+                    b.x, b.y, b.z,
+                    c.x, c.y, c.z,
+                    col
+                );
+                draw_edge_screen_depth(
+                    framebuffer,
+                    c.x, c.y, c.z,
+                    a.x, a.y, a.z,
+                    col
+                );
+            }
+        }
+    }
+
+        /// Push the ship back along forward if it intrudes any obstacle sphere.
+    fn avoid_collisions(&self, desired: Vec3, forward: Vec3, obstacles: &[(Vec3, f32)]) -> Vec3 {
+        let mut pos = desired;
+        let mut fwd = forward;
+        if glm::length(&fwd) < 1e-5 {
+            fwd = Vec3::new(0.0, 0.0, -1.0);
+        }
+        fwd = glm::normalize(&fwd);
+
+        for (center, radius) in obstacles {
+            let to_c = pos - *center;
+            let d = glm::length(&to_c);
+            let min_d = *radius;
+            if d.is_finite() && d < min_d {
+                // push outward along -forward so the ship remains camera-front
+                let push = (min_d - d) + 1.0;
+                pos += -fwd * push;
+            }
+        }
+        pos
     }
 
     fn draw_trail(&self, fb: &mut Framebuffer, view: &Mat4, proj: &Mat4, screen: (f32,f32), pts: &Vec<Vec3>, color: u32) {
@@ -701,8 +1012,10 @@ impl App {
         }
     }
 
-    fn draw_warp_overlay(&self, fb: &mut Framebuffer, progress: f32) {
+    fn draw_warp_overlay(&self, fb: &mut Framebuffer, mut progress: f32) {
         let (w, h) = (fb.width as isize, fb.height as isize);
+        if w <= 0 || h <= 0 { return; }
+        progress = progress.clamp(0.0, 1.0);
         let (cx, cy) = ((w / 2) as isize, (h / 2) as isize);
 
         let streaks = 140usize;

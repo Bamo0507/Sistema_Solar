@@ -77,4 +77,17 @@ impl Camera {
 
     /// Reset mouse accumulator (call when switching inspect target)
     #[inline] pub fn reset_mouse(&mut self) { self.last_mouse = None; }
+
+    /// Return the current camera distance from target.
+    #[inline]
+    pub fn distance(&self) -> f32 { self.dist }
+
+    /// Compute and return the eye/world position given a target.
+    pub fn eye(&self, target: Vec3) -> Vec3 {
+        Vec3::new(
+            target.x + self.dist * self.pitch.cos() * self.yaw.sin(),
+            target.y + self.dist * self.pitch.sin(),
+            target.z + self.dist * self.pitch.cos() * self.yaw.cos(),
+        )
+    }
 }

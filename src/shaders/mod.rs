@@ -1,9 +1,9 @@
 pub mod util;
 pub mod star;
 pub mod planet;
-pub mod pipeline;
+pub mod vertex_shader;
 
-pub use pipeline::vertex_shader;
+pub use vertex_shader::vertex_shader;
 
 use nalgebra_glm as glm;
 use glm::Vec3;
